@@ -1,0 +1,60 @@
+import pandas as pd
+
+# --- 配置 ---
+# 输入文件：只包含有序结构特征的 Excel 文件
+input_excel_path = r'C:\Users\56595\Desktop\结构特征.xlsx'
+# 输出文件：经过 PLD 筛选后的最终候选结构特征
+output_excel_path = r'C:\Users\56595\Desktop\最终候选结构特征_PLD筛选后.xlsx'
+
+# PLD 筛选阈值 (单位：埃, Å)
+pld_threshold = 3.4
+# Excel 文件中代表“孔限制直径”的列名
+pld_column_name = '孔限制直径'
+# --- 配置结束 ---
+
+print(f"开始处理文件: {input_excel_path}")
+print(f"筛选标准: {pld_column_name} > {pld_threshold} Å")
+
+try:
+    # --- 第一步: 读取包含有序结构特征的 Excel 文件 ---
+    df_ordered = pd.read_excel(input_excel_path, engine='openpyxl')
+    print(f"成功读取 {len(df_ordered)} 行有序结构数据。")
+
+    # 检查 PLD 列是否存在
+    if pld_column_name not in df_ordered.columns:
+        print(f"错误: 在文件头中找不到列 '{pld_column_name}'。请检查列名。")
+        exit()
+
+    # --- 第二步: 进行 PLD 筛选 ---
+    print("开始应用 PLD 筛选...")
+
+    # 转换 PLD 列为数值类型，无法转换的设为 NaN
+    df_ordered[pld_column_name] = pd.to_numeric(df_ordered[pld_column_name], errors='coerce')
+
+    # 统计无法转换的行数
+    invalid_count = df_ordered[pld_column_name].isna().sum()
+    if invalid_count > 0:
+        print(f"警告: '{pld_column_name}' 列中有 {invalid_count} 行的值无法转换为数字，这些行将不会被筛选选中。")
+
+    # 应用筛选条件: PLD > 阈值 且 PLD 不是 NaN
+    pld_filter_mask = (df_ordered[pld_column_name].notna()) & (df_ordered[pld_column_name] > pld_threshold)
+
+    # 获取最终筛选后的 DataFrame
+    df_final_candidates = df_ordered[pld_filter_mask].copy()
+
+    num_final_candidates = len(df_final_candidates)
+    print(f"筛选后剩余 {num_final_candidates} 个最终候选结构。")
+
+    # --- 第三步: 导出最终结果 ---
+    print(f"\n准备将 {num_final_candidates} 个最终候选结构数据导出到 Excel: {output_excel_path}")
+    df_final_candidates.to_excel(output_excel_path, index=False, engine='openpyxl')
+
+    print(f"\n处理完成！最终候选结构特征已保存到:")
+    print(output_excel_path)
+
+except FileNotFoundError:
+    print(f"错误: 输入文件未找到 '{input_excel_path}'。")
+except ImportError:
+    print("错误: 需要 pandas 和 openpyxl 库。请使用 'pip install pandas openpyxl' 安装。")
+except Exception as e:
+    print(f"处理过程中发生错误: {e}")

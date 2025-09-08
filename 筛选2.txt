@@ -1,0 +1,127 @@
+import pandas as pd
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.cluster import KMeans
+from sklearn.metrics import pairwise_distances_argmin_min
+import numpy as np  # 确保导入 numpy
+
+# --- 配置 ---
+# 输入文件：包含 4567 个最终候选结构特征的 Excel 文件
+input_excel_path = r'C:\Users\56595\Desktop\结构特征（＞3.4）_PLD筛选后.xlsx'
+# 输出文件：选出的 500 个训练样本的特征
+output_excel_path = r'C:\Users\56595\Desktop\训练集样本_500个.xlsx'
+
+# 要选择的样本数量 (即 K-Means 的簇数 k)
+n_samples_to_select = 500
+
+# 用于聚类的特征列名 (请根据您的 Excel 文件仔细核对！)
+numerical_features = [
+    '最大孔径', '孔限制直径', '最大自由孔径',
+    '孔体积', '比表面积', '孔体积分数', '比体积'
+]
+categorical_features = [
+    '金属类型', '是否开放金属位点'
+]
+# 包含 MOF 名称的列，用于最终识别选出的样本
+name_column = '名称'
+# --- 配置结束 ---
+
+print("开始多样性采样流程...")
+
+try:
+    # --- 第一步: 加载数据 ---
+    print(f"加载最终候选结构数据从: {input_excel_path}")
+    df_candidates = pd.read_excel(input_excel_path, engine='openpyxl')
+    print(f"成功加载 {len(df_candidates)} 个候选结构。")
+
+    # 确保所有需要的列都存在
+    all_features = numerical_features + categorical_features
+    missing_cols = [col for col in all_features + [name_column] if col not in df_candidates.columns]
+    if missing_cols:
+        print(f"错误: Excel 文件中缺少以下必需的列: {missing_cols}")
+        exit()
+
+    # (可选) 处理 '是否开放金属位点' 列中的潜在非字符串值 (例如布尔值)
+    if '是否开放金属位点' in categorical_features:
+        df_candidates['是否开放金属位点'] = df_candidates['是否开放金属位点'].astype(str)  # 统一转为字符串
+
+    # 提取用于聚类的特征子集
+    df_features_for_clustering = df_candidates[all_features].copy()
+
+    # --- 第二步: 特征预处理 ---
+    print("进行特征预处理 (标准化数值特征，独热编码分类特征)...")
+
+    # 创建预处理器
+    # handle_unknown='ignore' 避免在独热编码遇到未知类别时出错
+    # remainder='drop' 表示只保留转换后的特征，丢弃原始列
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ('num', StandardScaler(), numerical_features),
+            ('cat', OneHotEncoder(handle_unknown='ignore', sparse_output=False), categorical_features)
+        ],
+        remainder='drop'
+    )
+
+    # --- 第三步: K-Means 聚类 ---
+    print(f"执行 K-Means 聚类 (k={n_samples_to_select})...")
+
+    # 创建 K-Means 模型
+    # n_init='auto' 或 10 是推荐值，有助于提高结果稳定性
+    # random_state 使结果可复现
+    kmeans = KMeans(n_clusters=n_samples_to_select, random_state=42, n_init=10)
+
+    # 创建包含预处理和聚类的 Pipeline
+    pipeline = Pipeline([
+        ('preprocessing', preprocessor),
+        ('clustering', kmeans)
+    ])
+
+    # 拟合 Pipeline (进行预处理和聚类)
+    # 这里不需要 y (目标变量)
+    pipeline.fit(df_features_for_clustering)
+
+    # 获取聚类结果
+    # cluster_labels = pipeline.named_steps['clustering'].labels_ # 每个样本的簇标签 (如果需要)
+    centroids = pipeline.named_steps['clustering'].cluster_centers_  # 簇中心坐标 (在预处理后的空间)
+
+    # 获取预处理后的数据 (用于计算距离)
+    preprocessed_data = pipeline.named_steps['preprocessing'].transform(df_features_for_clustering)
+    print("聚类完成。")
+
+    # --- 第四步: 从簇中采样 (选择最接近质心的点) ---
+    print("从每个簇中选择最接近质心的样本...")
+
+    # 计算每个预处理后的数据点到所有簇中心的距离，并找出最近的那个簇中心对应的原始数据点的索引
+    closest_indices, _ = pairwise_distances_argmin_min(centroids, preprocessed_data)
+
+    # 去重 (理论上 K-Means 找到的最近点索引应该是唯一的，但以防万一)
+    unique_closest_indices = np.unique(closest_indices)
+
+    if len(unique_closest_indices) < n_samples_to_select:
+        print(
+            f"警告: 找到的唯一最近点数量 ({len(unique_closest_indices)}) 少于请求的样本数量 ({n_samples_to_select})。可能是由于数据点非常接近或重复。将使用找到的唯一索引。")
+        final_indices = unique_closest_indices
+    else:
+        final_indices = unique_closest_indices[:n_samples_to_select]  # 确保最多选 n_samples_to_select 个
+
+    # 使用找到的索引从原始 DataFrame 中选出样本
+    df_selected_samples = df_candidates.iloc[final_indices].copy()
+    print(f"已成功选出 {len(df_selected_samples)} 个代表性样本。")
+
+    # --- 第五步: 导出选定的样本 ---
+    print(f"准备将选定的 {len(df_selected_samples)} 个样本导出到 Excel: {output_excel_path}")
+    df_selected_samples.to_excel(output_excel_path, index=False, engine='openpyxl')
+
+    print(f"\n多样性采样完成！包含 {len(df_selected_samples)} 个训练样本的数据已保存到:")
+    print(output_excel_path)
+
+except FileNotFoundError:
+    print(f"错误: 输入文件未找到 '{input_excel_path}'。")
+except ImportError:
+    print("错误: 需要 pandas, scikit-learn 和 openpyxl 库。")
+    print("请使用 'pip install pandas scikit-learn openpyxl' 安装它们。")
+except KeyError as e:
+    print(f"错误: 在 Excel 文件中找不到指定的列名: {e}。请仔细检查配置中的列名是否与 Excel 文件完全一致。")
+except Exception as e:
+    print(f"处理过程中发生错误: {e}")

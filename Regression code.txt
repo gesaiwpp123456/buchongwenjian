@@ -1,0 +1,609 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+from sklearn.linear_model import Ridge, Lasso, ElasticNet
+from sklearn.svm import SVR
+from sklearn.neural_network import MLPRegressor
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
+from sklearn.metrics import r2_score, mean_absolute_error, mean_squared_error
+from sklearn.preprocessing import RobustScaler, PolynomialFeatures, PowerTransformer
+from sklearn.pipeline import Pipeline
+import shap
+import warnings
+
+warnings.filterwarnings('ignore')
+
+plt.rcParams['font.sans-serif'] = ['Arial', 'DejaVu Sans']
+plt.rcParams['axes.unicode_minus'] = False
+plt.rcParams['figure.dpi'] = 300
+plt.rcParams['savefig.dpi'] = 300
+plt.rcParams['font.weight'] = 'bold'
+plt.rcParams['axes.labelweight'] = 'bold'
+plt.rcParams['axes.titleweight'] = 'bold'
+plt.rcParams['xtick.labelsize'] = 10
+plt.rcParams['ytick.labelsize'] = 10
+
+
+def calculate_comprehensive_metrics(y_true, y_pred, y_original_true=None, y_original_pred=None):
+    """计算综合评估指标包括MSE和RMSE"""
+    metrics = {}
+
+    # 基础回归指标
+    metrics['R2'] = r2_score(y_true, y_pred)
+    metrics['MSE'] = mean_squared_error(y_true, y_pred)
+    metrics['RMSE'] = np.sqrt(metrics['MSE'])
+    metrics['MAE'] = mean_absolute_error(y_true, y_pred)
+
+    # 相对误差指标
+    if len(y_true) > 0:
+        y_std = np.std(y_true)
+        y_mean = np.mean(y_true)
+        metrics['RMSE_relative'] = metrics['RMSE'] / (y_std + 1e-8)
+        metrics['MAE_relative'] = metrics['MAE'] / (y_std + 1e-8)
+        metrics['RMSE_normalized'] = metrics['RMSE'] / (y_mean + 1e-8)
+
+    # 如果提供了原始数据，计算原始尺度的指标
+    if y_original_true is not None and y_original_pred is not None:
+        metrics['Original_R2'] = r2_score(y_original_true, y_original_pred)
+        metrics['Original_MSE'] = mean_squared_error(y_original_true, y_original_pred)
+        metrics['Original_RMSE'] = np.sqrt(metrics['Original_MSE'])
+        metrics['Original_MAE'] = mean_absolute_error(y_original_true, y_original_pred)
+
+        # 相对误差 (%)
+        mean_original = np.mean(y_original_true)
+        std_original = np.std(y_original_true)
+        if mean_original > 0:
+            metrics['RMSE_percent'] = (metrics['Original_RMSE'] / mean_original) * 100
+            metrics['MAE_percent'] = (metrics['Original_MAE'] / mean_original) * 100
+        if std_original > 0:
+            metrics['RMSE_std_ratio'] = metrics['Original_RMSE'] / std_original
+
+    return metrics
+
+
+def evaluate_rmse_quality(rmse, y_std, data_range):
+    """评估RMSE质量"""
+    rmse_relative = rmse / y_std if y_std > 0 else float('inf')
+    rmse_range_ratio = rmse / data_range if data_range > 0 else float('inf')
+
+    if rmse_relative < 0.2:
+        quality = "优秀"
+        color = "green"
+    elif rmse_relative < 0.3:
+        quality = "良好"
+        color = "blue"
+    elif rmse_relative < 0.5:
+        quality = "中等"
+        color = "orange"
+    else:
+        quality = "差"
+        color = "red"
+
+    return quality, color, rmse_relative
+
+
+def inverse_transform_predictions(y_pred, transformation_type, transformer=None, boxcox_lambda=None):
+    """反变换预测值到原始尺度"""
+    if transformation_type == 'original':
+        return y_pred
+    elif transformation_type == 'log':
+        return 10 ** (y_pred) - 1e-10
+    elif transformation_type == 'sqrt':
+        return y_pred ** 2
+    elif transformation_type == 'boxcox' and boxcox_lambda is not None:
+        if boxcox_lambda == 0:
+            return np.exp(y_pred) - 1e-6
+        else:
+            return (y_pred * boxcox_lambda + 1) ** (1 / boxcox_lambda) - 1e-6
+    elif transformation_type == 'yeo_johnson' and transformer is not None:
+        return transformer.inverse_transform(y_pred.reshape(-1, 1)).flatten()
+    else:
+        return y_pred
+
+
+def create_advanced_features(df):
+    """创建高级特征工程"""
+    features = df[['LFPD', 'cm3_g', 'ASA_m2_g', 'AV_VF']].copy()
+
+    # 基础工程特征
+    features['pore_efficiency'] = features['cm3_g'] * features['AV_VF']
+    features['surface_density'] = features['ASA_m2_g'] / (features['cm3_g'] + 1e-6)
+
+    # 非线性变换
+    features['log_LFPD'] = np.log(features['LFPD'] + 1)
+    features['log_cm3_g'] = np.log(features['cm3_g'] + 1)
+    features['log_ASA'] = np.log(features['ASA_m2_g'] + 1)
+    features['sqrt_AV_VF'] = np.sqrt(features['AV_VF'])
+
+    # 高阶交互特征
+    features['pore_shape'] = features['LFPD'] / (features['ASA_m2_g'] + 1e-6)
+    features['volume_accessibility'] = features['cm3_g'] * features['LFPD']
+    features['surface_porosity'] = features['ASA_m2_g'] * features['AV_VF']
+    features['geometric_mean'] = np.sqrt(features['LFPD'] * features['cm3_g'])
+
+    # 比率特征
+    features['size_ratio'] = features['LFPD'] / (features['cm3_g'] ** (1 / 3) + 1e-6)
+    features['efficiency_ratio'] = features['pore_efficiency'] / (features['ASA_m2_g'] + 1e-6)
+
+    return features
+
+
+def try_multiple_transformations(y):
+    """尝试多种目标变量变换"""
+    transformations = {}
+
+    # 原始
+    transformations['original'] = y.copy()
+
+    # 对数变换
+    transformations['log'] = np.log10(y + 1e-10)
+
+    # Box-Cox变换
+    try:
+        from scipy.stats import boxcox
+        y_boxcox, lambda_param = boxcox(y + 1e-6)
+        transformations['boxcox'] = y_boxcox
+        transformations['boxcox_lambda'] = lambda_param
+    except:
+        transformations['boxcox'] = transformations['log']
+        transformations['boxcox_lambda'] = 0
+
+    # 平方根变换
+    transformations['sqrt'] = np.sqrt(y)
+
+    # Yeo-Johnson变换
+    pt = PowerTransformer(method='yeo-johnson')
+    y_yj = pt.fit_transform(y.values.reshape(-1, 1)).flatten()
+    transformations['yeo_johnson'] = y_yj
+    transformations['yj_transformer'] = pt
+
+    return transformations
+
+
+def build_ensemble_model(X_train, y_train):
+    """构建集成模型"""
+    models = {
+        'ridge': Ridge(alpha=10),
+        'lasso': Lasso(alpha=0.1),
+        'elastic': ElasticNet(alpha=0.1, l1_ratio=0.5),
+        'svr': SVR(kernel='rbf', C=10, gamma='scale', epsilon=0.1),
+        'rf': RandomForestRegressor(n_estimators=100, max_depth=7, random_state=42),
+        'gbm': GradientBoostingRegressor(n_estimators=100, max_depth=5, random_state=42),
+        'mlp': MLPRegressor(hidden_layer_sizes=(50, 25), max_iter=1000, random_state=42)
+    }
+
+    trained_models = {}
+    for name, model in models.items():
+        try:
+            model.fit(X_train, y_train)
+            trained_models[name] = model
+        except Exception as e:
+            print(f"Failed to train {name}: {e}")
+
+    return trained_models
+
+
+def create_ensemble_predictions(models, X_test):
+    """创建集成预测"""
+    predictions = {}
+    for name, model in models.items():
+        try:
+            pred = model.predict(X_test)
+            predictions[name] = pred
+        except:
+            continue
+
+    if predictions:
+        ensemble_pred = np.mean(list(predictions.values()), axis=0)
+        predictions['ensemble'] = ensemble_pred
+
+    return predictions
+
+
+def comprehensive_analysis(df):
+    """综合分析"""
+    print("=== 增强版MOF回归分析 (包含MSE/RMSE评估) ===")
+
+    # 1. 目标变量统计
+    y_original = df['Loading_Avg_mol_kg'].copy()
+    y_stats = {
+        'min': y_original.min(),
+        'max': y_original.max(),
+        'mean': y_original.mean(),
+        'std': y_original.std(),
+        'range': y_original.max() - y_original.min()
+    }
+
+    print(f"\n目标变量统计:")
+    print(f"  范围: {y_stats['min']:.2e} - {y_stats['max']:.2e} mol/kg")
+    print(f"  均值: {y_stats['mean']:.2e} mol/kg")
+    print(f"  标准差: {y_stats['std']:.2e} mol/kg")
+    print(f"  变异系数: {(y_stats['std'] / y_stats['mean']) * 100:.1f}%")
+
+    # 2. 创建高级特征
+    features = create_advanced_features(df)
+    print(f"\n创建了 {len(features.columns)} 个特征")
+
+    # 3. 尝试多种目标变量变换
+    transformations = try_multiple_transformations(y_original)
+
+    # 4. 特征选择
+    corr_matrix = features.corr().abs()
+    upper_tri = corr_matrix.where(np.triu(np.ones(corr_matrix.shape), k=1).astype(bool))
+    high_corr_features = [column for column in upper_tri.columns if any(upper_tri[column] > 0.9)]
+
+    features_filtered = features.drop(columns=high_corr_features)
+    print(f"移除了 {len(high_corr_features)} 个高相关特征")
+    print(f"最终特征数量: {len(features_filtered.columns)}")
+
+    # 5. 标准化特征
+    scaler = RobustScaler()
+    X_scaled = pd.DataFrame(
+        scaler.fit_transform(features_filtered),
+        columns=features_filtered.columns,
+        index=features_filtered.index
+    )
+
+    best_results = {}
+
+    # 6. 对每种变换测试模型
+    for transform_name, y_transform in transformations.items():
+        if transform_name in ['boxcox_lambda', 'yj_transformer']:
+            continue
+
+        print(f"\n--- 测试 {transform_name} 变换 ---")
+
+        # 分割数据
+        X_train, X_test, y_train, y_test = train_test_split(
+            X_scaled, y_transform, test_size=0.2, random_state=42
+        )
+
+        _, _, y_original_train, y_original_test = train_test_split(
+            X_scaled, y_original, test_size=0.2, random_state=42
+        )
+
+        # 构建模型
+        models = build_ensemble_model(X_train, y_train)
+        predictions = create_ensemble_predictions(models, X_test)
+
+        # 评估每个模型
+        transform_results = {}
+        for model_name, pred in predictions.items():
+            # 变换空间的指标
+            metrics = calculate_comprehensive_metrics(y_test, pred)
+
+            # 反变换到原始空间
+            try:
+                if transform_name == 'boxcox':
+                    boxcox_lambda = transformations.get('boxcox_lambda', 0)
+                    pred_original = inverse_transform_predictions(
+                        pred, transform_name, boxcox_lambda=boxcox_lambda
+                    )
+                elif transform_name == 'yeo_johnson':
+                    transformer = transformations.get('yj_transformer')
+                    pred_original = inverse_transform_predictions(
+                        pred, transform_name, transformer=transformer
+                    )
+                else:
+                    pred_original = inverse_transform_predictions(pred, transform_name)
+
+                # 计算原始空间的指标
+                original_metrics = calculate_comprehensive_metrics(
+                    y_original_test, pred_original, y_original_test, pred_original
+                )
+                metrics.update(original_metrics)
+
+            except Exception as e:
+                print(f"警告: {model_name} 反变换失败: {e}")
+                pred_original = pred
+
+            transform_results[model_name] = {
+                'metrics': metrics,
+                'pred_transformed': pred,
+                'pred_original': pred_original
+            }
+
+        # 找到最佳模型
+        best_model = max(transform_results.keys(),
+                         key=lambda x: transform_results[x]['metrics']['R2'])
+        best_metrics = transform_results[best_model]['metrics']
+
+        print(f"最佳 {transform_name}: {best_model}")
+        print(f"  变换空间 - R²: {best_metrics['R2']:.3f}, "
+              f"RMSE: {best_metrics['RMSE']:.4f}, MSE: {best_metrics['MSE']:.6f}")
+
+        if 'Original_R2' in best_metrics:
+            rmse_quality, rmse_color, rmse_relative = evaluate_rmse_quality(
+                best_metrics['Original_RMSE'], y_stats['std'], y_stats['range']
+            )
+
+            print(f"  原始空间   - R²: {best_metrics['Original_R2']:.3f}, "
+                  f"RMSE: {best_metrics['Original_RMSE']:.2e}, MSE: {best_metrics['Original_MSE']:.2e}")
+            print(f"  RMSE质量   - {rmse_quality} (相对标准差: {rmse_relative:.2f})")
+
+            if 'RMSE_percent' in best_metrics:
+                print(f"  相对误差   - RMSE: {best_metrics['RMSE_percent']:.1f}%, "
+                      f"MAE: {best_metrics['MAE_percent']:.1f}%")
+
+        best_results[transform_name] = {
+            'best_model': best_model,
+            'best_metrics': best_metrics,
+            'all_results': transform_results,
+            'predictions': transform_results[best_model]['pred_transformed'],
+            'predictions_original': transform_results[best_model]['pred_original'],
+            'y_test': y_test,
+            'y_original_test': y_original_test,
+            'models': models,
+            'X_train': X_train,
+            'X_test': X_test,
+            'feature_names': X_scaled.columns.tolist(),
+            'transformation_info': {
+                'type': transform_name,
+                'lambda': transformations.get('boxcox_lambda'),
+                'transformer': transformations.get('yj_transformer')
+            }
+        }
+
+    # 7. 找到全局最佳
+    overall_best = max(best_results.keys(), key=lambda x: best_results[x]['best_metrics']['R2'])
+    best_result = best_results[overall_best]
+    best_model_name = best_result['best_model']
+    best_model_obj = best_result['models'][best_model_name]
+    best_metrics = best_result['best_metrics']
+
+    print(f"\n=== 全局最佳结果 ===")
+    print(f"变换: {overall_best}")
+    print(f"模型: {best_model_name}")
+    print(f"变换空间指标:")
+    print(f"  R²: {best_metrics['R2']:.3f}")
+    print(f"  RMSE: {best_metrics['RMSE']:.4f}")
+    print(f"  MSE: {best_metrics['MSE']:.6f}")
+    print(f"  MAE: {best_metrics['MAE']:.4f}")
+
+    if 'Original_R2' in best_metrics:
+        rmse_quality, _, rmse_relative = evaluate_rmse_quality(
+            best_metrics['Original_RMSE'], y_stats['std'], y_stats['range']
+        )
+
+        print(f"原始空间指标:")
+        print(f"  R²: {best_metrics['Original_R2']:.3f}")
+        print(f"  RMSE: {best_metrics['Original_RMSE']:.2e} mol/kg ({rmse_quality})")
+        print(f"  MSE: {best_metrics['Original_MSE']:.2e} mol²/kg²")
+        print(f"  MAE: {best_metrics['Original_MAE']:.2e} mol/kg")
+        print(f"  RMSE/标准差: {rmse_relative:.3f}")
+
+        if 'RMSE_percent' in best_metrics:
+            print(f"相对性能:")
+            print(f"  RMSE: {best_metrics['RMSE_percent']:.1f}% of mean")
+            print(f"  MAE: {best_metrics['MAE_percent']:.1f}% of mean")
+
+    # 8. SHAP分析
+    shap_values = None
+    X_sample = None
+
+    if best_result['best_metrics']['R2'] > 0.3:
+        print(f"\n🎯 执行SHAP分析...")
+
+        try:
+            if best_model_name in ['rf', 'gbm']:
+                explainer = shap.TreeExplainer(best_model_obj)
+                sample_size = min(50, len(best_result['X_test']))
+                X_sample = best_result['X_test'].iloc[:sample_size]
+                shap_values = explainer.shap_values(X_sample)
+                print(f"✅ SHAP分析完成，样本数: {sample_size}")
+            else:
+                print(f"⚠️ {best_model_name} 不支持SHAP分析")
+        except Exception as e:
+            print(f"⚠️ SHAP分析失败: {e}")
+
+    # 9. 可视化结果
+    fig, axes = plt.subplots(2, 3, figsize=(20, 12))
+
+    # A. R²比较
+    ax1 = axes[0, 0]
+    transform_names = list(best_results.keys())
+    r2_scores = [best_results[name]['best_metrics']['R2'] for name in transform_names]
+
+    bars = ax1.bar(transform_names, r2_scores, alpha=0.7, color='steelblue')
+    ax1.set_ylabel('R² Score', weight='bold')
+    ax1.set_title('R² Performance Comparison', weight='bold')
+    ax1.tick_params(axis='x', rotation=45)
+    ax1.grid(alpha=0.3)
+
+    for bar, score in zip(bars, r2_scores):
+        ax1.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.01,
+                 f'{score:.3f}', ha='center', va='bottom', weight='bold')
+
+    # B. RMSE比较
+    ax2 = axes[0, 1]
+    rmse_scores = []
+    rmse_colors = []
+    for name in transform_names:
+        metrics = best_results[name]['best_metrics']
+        if 'Original_RMSE' in metrics:
+            rmse = metrics['Original_RMSE']
+            _, color, _ = evaluate_rmse_quality(rmse, y_stats['std'], y_stats['range'])
+        else:
+            rmse = metrics['RMSE']
+            color = 'gray'
+        rmse_scores.append(rmse)
+        rmse_colors.append(color)
+
+    bars = ax2.bar(transform_names, rmse_scores, alpha=0.7, color=rmse_colors)
+    ax2.set_ylabel('RMSE', weight='bold')
+    ax2.set_title('RMSE Performance Comparison', weight='bold')
+    ax2.tick_params(axis='x', rotation=45)
+    ax2.grid(alpha=0.3)
+    ax2.set_yscale('log')
+
+    for bar, score in zip(bars, rmse_scores):
+        ax2.text(bar.get_x() + bar.get_width() / 2, bar.get_height() * 1.1,
+                 f'{score:.1e}', ha='center', va='bottom', weight='bold', fontsize=8)
+
+    # C. MSE比较
+    ax3 = axes[0, 2]
+    mse_scores = []
+    for name in transform_names:
+        metrics = best_results[name]['best_metrics']
+        if 'Original_MSE' in metrics:
+            mse_scores.append(metrics['Original_MSE'])
+        else:
+            mse_scores.append(metrics['MSE'])
+
+    bars = ax3.bar(transform_names, mse_scores, alpha=0.7, color='coral')
+    ax3.set_ylabel('MSE', weight='bold')
+    ax3.set_title('MSE Performance Comparison', weight='bold')
+    ax3.tick_params(axis='x', rotation=45)
+    ax3.grid(alpha=0.3)
+    ax3.set_yscale('log')
+
+    for bar, score in zip(bars, mse_scores):
+        ax3.text(bar.get_x() + bar.get_width() / 2, bar.get_height() * 1.1,
+                 f'{score:.1e}', ha='center', va='bottom', weight='bold', fontsize=8)
+
+    # D. 最佳模型预测 (原始空间)
+    ax4 = axes[1, 0]
+    if 'Original_R2' in best_metrics:
+        y_original_test = best_result['y_original_test']
+        y_original_pred = best_result['predictions_original']
+
+        ax4.scatter(y_original_test, y_original_pred, alpha=0.7, color='green', s=50)
+        min_val = min(y_original_test.min(), y_original_pred.min())
+        max_val = max(y_original_test.max(), y_original_pred.max())
+        ax4.plot([min_val, max_val], [min_val, max_val], 'r--', linewidth=2)
+
+        ax4.set_xlabel('Actual (mol/kg)', weight='bold')
+        ax4.set_ylabel('Predicted (mol/kg)', weight='bold')
+        ax4.set_title(
+            f'Best Model Performance\nR²={best_metrics["Original_R2"]:.3f}, RMSE={best_metrics["Original_RMSE"]:.2e}',
+            weight='bold')
+        ax4.grid(alpha=0.3)
+        ax4.set_xscale('log')
+        ax4.set_yscale('log')
+    else:
+        ax4.text(0.5, 0.5, 'Original space\nevaluation\nnot available',
+                 ha='center', va='center', transform=ax4.transAxes, weight='bold')
+
+    # E. 特征重要性
+    ax5 = axes[1, 1]
+    if hasattr(best_model_obj, 'feature_importances_'):
+        importances = best_model_obj.feature_importances_
+        feature_names = best_result['feature_names']
+        indices = np.argsort(importances)[::-1][:10]
+
+        bars = ax5.barh(range(len(indices)), importances[indices], alpha=0.7)
+        ax5.set_xlabel('Importance', weight='bold')
+        ax5.set_ylabel('Features', weight='bold')
+        ax5.set_title(f'Top 10 Feature Importance', weight='bold')
+        ax5.set_yticks(range(len(indices)))
+        ax5.set_yticklabels([feature_names[i] for i in indices])
+        ax5.grid(alpha=0.3)
+        ax5.invert_yaxis()
+    else:
+        ax5.text(0.5, 0.5, 'Feature importance\nnot available',
+                 ha='center', va='center', transform=ax5.transAxes, weight='bold')
+
+    # F. RMSE质量评估
+    ax6 = axes[1, 2]
+    if 'Original_RMSE' in best_metrics:
+        rmse_categories = ['优秀', '良好', '中等', '差']
+        rmse_counts = [0, 0, 0, 0]
+
+        for name in transform_names:
+            metrics = best_results[name]['best_metrics']
+            if 'Original_RMSE' in metrics:
+                quality, _, _ = evaluate_rmse_quality(metrics['Original_RMSE'], y_stats['std'], y_stats['range'])
+                if quality == '优秀':
+                    rmse_counts[0] += 1
+                elif quality == '良好':
+                    rmse_counts[1] += 1
+                elif quality == '中等':
+                    rmse_counts[2] += 1
+                else:
+                    rmse_counts[3] += 1
+
+        colors = ['green', 'blue', 'orange', 'red']
+        bars = ax6.bar(rmse_categories, rmse_counts, alpha=0.7, color=colors)
+        ax6.set_ylabel('Count', weight='bold')
+        ax6.set_title('RMSE Quality Distribution', weight='bold')
+        ax6.grid(alpha=0.3)
+
+        for bar, count in zip(bars, rmse_counts):
+            if count > 0:
+                ax6.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 0.05,
+                         f'{count}', ha='center', va='bottom', weight='bold')
+    else:
+        ax6.text(0.5, 0.5, 'RMSE quality\nevaluation\nnot available',
+                 ha='center', va='center', transform=ax6.transAxes, weight='bold')
+
+    plt.tight_layout()
+    plt.savefig(r'C:\Users\56595\Desktop\enhanced_regression_with_mse_rmse.png',
+                dpi=300, bbox_inches='tight', facecolor='white')
+    plt.show()
+
+    return best_results, overall_best, y_stats
+
+
+def main():
+    # 加载数据
+    df = pd.read_csv(r'C:\Users\56595\Desktop\active_mofs_309.csv')
+    print(f"Active MOF samples: {len(df)}")
+
+    # 执行综合分析
+    results, best_transform, y_stats = comprehensive_analysis(df)
+
+    best_metrics = results[best_transform]['best_metrics']
+
+    # 最终评估和建议
+    print("\n=== 最终评估和建议 ===")
+
+    if 'Original_RMSE' in best_metrics:
+        rmse_original = best_metrics['Original_RMSE']
+        mse_original = best_metrics['Original_MSE']
+        rmse_quality, _, rmse_relative = evaluate_rmse_quality(
+            rmse_original, y_stats['std'], y_stats['range']
+        )
+
+        print(f"📊 MSE/RMSE性能评估:")
+        print(f"  MSE: {mse_original:.2e} mol²/kg²")
+        print(f"  RMSE: {rmse_original:.2e} mol/kg")
+        print(f"  RMSE质量: {rmse_quality}")
+        print(f"  RMSE/标准差: {rmse_relative:.3f}")
+
+        # 根据MOF研究标准给出建议
+        if rmse_relative < 0.2:
+            print("✅ RMSE表现优秀！达到顶级期刊标准")
+        elif rmse_relative < 0.3:
+            print("✅ RMSE表现良好！适合主流期刊发表")
+        elif rmse_relative < 0.5:
+            print("⚠️ RMSE表现中等，建议进一步优化")
+        else:
+            print("❌ RMSE表现较差，需要重新考虑建模策略")
+
+    if best_metrics['R2'] > 0.7:
+        print("✅ R²表现优秀！")
+    elif best_metrics['R2'] > 0.5:
+        print("✅ R²表现良好！")
+    else:
+        print("⚠️ R²表现需要改进")
+
+    # 为期刊投稿提供建议
+    print(f"\n📝 期刊投稿建议:")
+    if 'Original_RMSE' in best_metrics and best_metrics['R2'] > 0.7:
+        rmse_rel = best_metrics['Original_RMSE'] / y_stats['std']
+        if rmse_rel < 0.25:
+            print("  - 适合投稿高影响因子期刊 (IF > 8)")
+        elif rmse_rel < 0.35:
+            print("  - 适合投稿中等影响因子期刊 (IF 5-8)")
+        else:
+            print("  - 适合投稿专业期刊 (IF 3-5)")
+    else:
+        print("  - 建议进一步优化模型后再投稿")
+
+    return results
+
+
+if __name__ == "__main__":
+    results = main()
